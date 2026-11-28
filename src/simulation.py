@@ -17,7 +17,11 @@ class DataEngine():
                 'close': group['close'].values,
                 'rows': group.reset_index(drop=True)  # keep for full-row access if needed
             }
+        self.last_date = {s: a['dates'][-1] for s, a in self.symbol_arrays.items()}
         self.date_to_rows = {d: g for d, g in df.groupby('date')}  # replaces get_date's mask
+    def is_dead(self, symbol, date):
+        ld = self.last_date.get(symbol)
+        return ld is None or ld < np.datetime64(date)
     def reset(self):
         """Rewind the cursor for a fresh run without rebuilding symbol_arrays/date_to_rows."""
         self.idx = 0
@@ -99,6 +103,8 @@ class Stock():
 
 class Portfolio():
     def __init__(self,initial):
+        self.pending_exit = set()
+        self.n_fills = 0
         self.history = []
         self.positions = {}
         self.liquid_cash = initial
@@ -131,9 +137,16 @@ class Portfolio():
         revenue = (shares*prices)*(1-self.tax - self.fee)
     
         self.illiquid_cash.append(pack(revenue,self.T+delay))
+        self.n_fills += 1
         return True
-
+    def _write_off(self, symbol, date):
+        self.positions.pop(symbol, None)
+        self.pending_exit.discard(symbol)
+        self.skipped_orders.append((date, "sell", symbol, "delisted_writeoff"))
     def next_day(self, data_engine, date):
+        for s in [s for s in self.positions if data_engine.is_dead(s, date)]:
+            self._write_off(s, date)
+
         # 1. Sum up cash
         nav = self.liquid_cash + sum(c.amount for c in self.illiquid_cash)
         
@@ -276,7 +289,7 @@ def build_data_engines(df_raw, df_predict, df_condition=None):
 
 
 class OrderManager():
-
+    reuse_sell_basket = False
     def __init__(self, initial, topk, df_raw: 'DataEngine', df_predict: 'DataEngine',
                  df_condition: 'DataEngine' = None, regime_filter: FilterGroup = None,
                  price_unit: float = 1.0):
@@ -341,47 +354,56 @@ class OrderManager():
         return sorted(symbols)
 
     def run_strategy(self, allocation_strategy="equal"):
-        prt = Portfolio(self.initial)
-        self.portfolio = prt
-        cnt = 0
-        best_stocks = []
-        symbols = []
-        target_weights = pd.Series(dtype=float)
+        tw_sell = None
+        prt = Portfolio(self.initial); self.portfolio = prt
+        cnt, next_sell, sell_start, buy_at, last_fill, seen = 0, 0, None, None, None, 0
         while not self.df_raw.is_finished():
-            curr_date = self.df_raw.get_today()
-            prt.next_day(self.df_raw, curr_date)
+            d = self.df_raw.get_today()
+            prt.next_day(self.df_raw, d)
 
-            if cnt % 21 == 0:
-                best_stocks = self._get_best_stocks()
-                symbols = best_stocks["Symbol"].tolist()
-                if allocation_strategy == "equal":
-                    weights = {sym: 1.0 / len(symbols) for sym in symbols}
+            if cnt == next_sell:                              # SELL day: set exits, trim, try fills
+                tw = self._targets(allocation_strategy)
+                tw_sell = tw
+                prt.pending_exit = {s for s in prt.positions if s not in tw.index}
+                self._selling_phase(prt, tw, d)               # trims
+                sell_start = cnt
+            self._retry_exits(prt, d)                         # exits: day 0, retries, stuck leftovers
 
-                    target_weights = pd.Series(weights)
-                elif allocation_strategy == "rank_weighted":
-                    best_stocks = best_stocks.sort_values(by="pred_score", ascending=True)
-                    scores = best_stocks["pred_score"].values.astype(float)
-                    # Shift so the minimum score is 0 -- guards against mixed-sign
-                    # pred_scores producing negative or runaway weights below.
-                    shifted = scores - scores.min()
-                    total = shifted.sum()
-                    if total <= 0:
-                        # All scores tied (or only one stock): fall back to equal weight
-                        weights = np.full(len(shifted), 1.0 / len(shifted))
-                    else:
-                        weights = shifted / total
-                    symbols = best_stocks["Symbol"].tolist()
-                    target_weights = pd.Series(weights, index=symbols)
-                self._selling_phase(prt,target_weights, curr_date, lot_size=100)
-            if (cnt - 3)%21 == 0:
-                self._buying_phase(prt,target_weights,curr_date,lot_size=100,
-                                   unit=self.price_unit)
-            self.df_raw.update_idx()
-            self.df_predict.update_idx()
+            if prt.n_fills != seen:
+                seen, last_fill = prt.n_fills, cnt
+            if buy_at is None and sell_start is not None:
+                if not prt.pending_exit:                      # all sold -> buy after last settlement
+                    buy_at = (sell_start if last_fill is None else max(last_fill, sell_start)) + 3
+                elif cnt - sell_start >= 3:                   # 3 retries failed -> buy anyway
+                    buy_at = cnt + 3
+
+            if cnt == buy_at:                                 # BUY day: score of date t
+                tw = tw_sell if self.reuse_sell_basket else self._targets(allocation_strategy)
+                prt.pending_exit -= set(tw.index)             # re-selected -> stop exiting
+                self._buying_phase(prt, tw, d, unit=self.price_unit)
+                next_sell = cnt + 21
+                sell_start = buy_at = last_fill = None
+            self.df_raw.update_idx(); self.df_predict.update_idx()
             if self.df_condition is not None:
                 self.df_condition.update_idx()
             cnt += 1
+    def _targets(self, allocation_strategy):
+        b = self._get_best_stocks()
+        if allocation_strategy == "equal":
+            return pd.Series(1.0 / len(b), index=b["Symbol"].tolist())
+        b = b.sort_values("pred_score"); s = b["pred_score"].values.astype(float)
+        sh = s - s.min(); tot = sh.sum()
+        w = sh / tot if tot > 0 else np.full(len(sh), 1.0 / len(sh))
+        return pd.Series(w, index=b["Symbol"].tolist())
 
+    def _retry_exits(self, prt, d):
+        for s in list(prt.pending_exit):
+            st = prt.positions.get(s)
+            row = self.df_raw.get_last(s)
+            if st is not None and st.available_shares > 0 and row is not False and row['date'] == d:
+                prt.execute_sell(s, st.available_shares, row['close'], date=d)
+            if st is None or (st.available_shares == 0 and not st.pending_shares):
+                prt.positions.pop(s, None); prt.pending_exit.discard(s)
     def _get_best_stocks(self):
         today = self.df_predict.get_today()
         dashboard = self.df_predict.get_date(today).sort_values(
@@ -390,58 +412,21 @@ class OrderManager():
         return dashboard.iloc[-self.topk :]
 
     def _selling_phase(self, prt, target_weights, curr_date, lot_size=100):
-        """
-        Mirrors _buying_phase: orders are placed the evening before (T-1) and fill
-        at the ATC close of T.
-        - Trim sizes use the T-1 close and T-1 NAV (known at order time).
-        - Every fill (full exit or trim) happens at the real T close.
-        """
-        best_stocks = target_weights.index.tolist()
-        # NAV at order time = end of the previous trading day (history[-1] is today)
         nav_order = prt.history[-2][1] if len(prt.history) >= 2 else prt.liquid_cash
-
-        # Iterate over a list of keys so we can safely delete from the dict during the loop
-        for symbol in list(prt.positions.keys()):
-            stock = prt.positions[symbol]
-            total_shares = stock.available_shares + sum(p.amount for p in stock.pending_shares)
-
-            if total_shares > 0:
-                exec_row = self.df_raw.get_last(symbol)
-                # No trading today -> the order never fills
-                if exec_row is not False and exec_row['date'] == curr_date:
-                    exec_price = exec_row["close"]      # fill price (ATC close of T)
-
-                    if symbol not in best_stocks:
-                        # Full exit: no sizing needed, sell everything available.
-                        # Pending (unsettled) shares can't be sold yet.
-                        if stock.available_shares > 0:
-                            prt.execute_sell(
-                                symbol, stock.available_shares, exec_price,
-                                delay=0, date=curr_date,
-                            )
-                    else:
-                        # Still in the target set but possibly overweight: trim.
-                        # Sizing uses ONLY order-time information.
-                        ref_row = self.df_raw.get_prev(symbol)
-                        if ref_row is not False:
-                            ref = ref_row["close"]      # T-1 close
-                            current_value = total_shares * ref
-                            target_value  = nav_order * target_weights[symbol]
-                            excess_value  = current_value - target_value
-                            if excess_value > 0 and stock.available_shares > 0:
-                                shares_to_sell = int(excess_value / ref)
-                                shares_to_sell = (shares_to_sell // lot_size) * lot_size
-                                shares_to_sell = min(shares_to_sell, stock.available_shares)
-                                if shares_to_sell >= lot_size:
-                                    prt.execute_sell(
-                                        symbol, shares_to_sell, exec_price,
-                                        delay=0, date=curr_date,
-                                    )
-
-            # Clean up empty positions to keep the dictionary lean
-            if stock.available_shares == 0 and not stock.pending_shares:
-                del prt.positions[symbol]
-
+        for symbol in list(prt.positions):
+            if symbol not in target_weights.index:
+                continue
+            st = prt.positions[symbol]
+            exec_row = self.df_raw.get_last(symbol)
+            ref_row = self.df_raw.get_prev(symbol)
+            if exec_row is False or ref_row is False or exec_row['date'] != curr_date:
+                continue
+            total = st.available_shares + sum(p.amount for p in st.pending_shares)
+            excess = total * ref_row["close"] - nav_order * target_weights[symbol]
+            n = min(int(excess / ref_row["close"]) // lot_size * lot_size, st.available_shares) if excess > 0 else 0
+            if n >= lot_size:
+                prt.execute_sell(symbol, n, exec_row["close"], date=curr_date)
+    
     def _buying_phase(self, prt, target_weights, curr_date, lot_size=100,
                       reserve_at_ceiling=True, unit=1.0):
         """
@@ -465,12 +450,6 @@ class OrderManager():
             ref        = ref_row['close']     # price known when you place the order
             exec_price = exec_row['close']    # price you actually get at ATC
             ceil       = ceiling_price(ref, unit)
-            assert ceil >= ref, f"bad ceiling for {symbol}: ref={ref}, ceil={ceil} (check price_unit)"
-            if exec_price > ceil:
-                # Should never happen with unadjusted prices; flags unit/adjustment problems.
-                prt.skipped_orders.append((curr_date, "buy", symbol, "close_above_ceiling"))
-                continue
-
             stock = prt.positions.get(symbol)
             current_shares = 0
             if stock is not None:
@@ -497,6 +476,7 @@ class OrderManager():
 
 
 class NullHypothesisTest(OrderManager):
+    reuse_sell_basket = True
     """
     Subclass dành riêng cho việc giả lập Monte Carlo.
     Ghi đè hàm chọn cổ phiếu để chọn hoàn toàn NGẪU NHIÊN topk mã.

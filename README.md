@@ -22,7 +22,7 @@ A modular Python toolkit for building and backtesting **Top-K cross-sectional ra
 | Features | 53 candidate features (27 of them WorldQuant-style alphas), market regime columns, forward-return targets, masking of rows near flagged data. All look-ahead-safe | `src/features.py`, `src/alpha_mining.py` |
 | Ranking | Walk-forward CV (rolling or expanding) with swappable models: XGBoost LambdaRank, XGBoost MSE, Lasso, LSTM, AlphaForge combiner | `src/models.py` |
 | Entry filter | Composable exposure filters evaluated on market columns | `src/simulation.py` |
-| Simulation | Day-by-day Top-K portfolio with fees, tax, settlement lag and lot sizes | `src/simulation.py` |
+| Simulation | Day-by-day Top-K portfolio with fees, tax, settlement lag, lot sizes, retried exits and delisting write-offs | `src/simulation.py` |
 | Evaluation | IC, NDCG, precision@k, CAGR, Sharpe, Sortino, Calmar, drawdown, equity curves | `src/evaluation.py` |
 | Significance | Block bootstrap and permutation tests, Holm correction, Sharpe-difference test | `src/significance_test.py` |
 | Tuning | Seed-ensembled selection of the LambdaRank pair count, with a statistical "plateau" rule | `src/tuning.py` |
@@ -140,12 +140,12 @@ history = pd.DataFrame(om.portfolio.history, columns=["date", "total_value"])
 | Component | Role |
 |---|---|
 | `DataEngine`, `build_data_engines` | Aligned, cursor-based data access with date-set checks (no look-ahead) |
-| `Portfolio` | Cash and positions, 0.1% fee per side, 0.1% sell tax, 3-day settlement lag |
-| `OrderManager` | Rebalances every 21 days into the top-`topk` by `pred_score`, 100-share lots; sells first (trims sized from the previous close), then 3 days later buys with orders sized from the previous close and capped by cash reserved at the ceiling price, filled at that day's close |
+| `Portfolio` | Cash and positions, 0.1% fee per side, 0.1% sell tax, 3-day settlement lag; a position whose symbol has no more price data is written off at zero |
+| `OrderManager` | Rebalances into the top-`topk` by `pred_score` in 100-share lots. Sell day: trim overweights and sell names that dropped out, retrying exits daily. Buy day: once the sale cash has settled (at least 3 days later), re-score and buy, with orders sized from the previous close, capped by cash reserved at the ceiling price and filled at that day's close. The next sell day is 21 days after the buy |
 | `StepFilter`, `RampFilter`, `FilterGroup` | Exposure multipliers; a `FilterGroup` applies its transformations when its condition string is true |
 | `NullHypothesisTest` | Same engine with random picks, for Monte Carlo baselines |
 
-The filter multiplier scales the buy shortfall on the buy day. Buy orders mimic an evening order filled at the next ATC close: shares are sized from the T-1 close and NAV, buying power is checked at the ceiling price, and cash is debited at the T close (details in [MODULES.md](MODULES.md)). Set `price_unit=1000.0` if `close` is in thousand VND, since the ceiling price depends on it. No slippage is modelled and ATC orders are assumed to fill in full.
+The filter multiplier scales the buy shortfall on the buy day. Buy orders mimic an evening order filled at the next ATC close: shares are sized from the T-1 close and NAV, buying power is checked at the ceiling price, and cash is debited at the T close (details in [MODULES.md](MODULES.md)). Set `price_unit=1000.0` if `close` is in thousand VND, since the ceiling price depends on it. A full cycle therefore lasts at least 24 trading days, and each basket is held 21 days, matching the 21-day label. The ceiling price is only used to reserve cash and is not validated. No slippage is modelled and ATC orders are assumed to fill in full.
 
 ### 5. Evaluation: `src/evaluation.py`
 
@@ -238,9 +238,11 @@ The workflows are kept for documentation. They reference a `data-storage` branch
 
 GitHub Actions secrets: `KAGGLE_USERNAME`, `KAGGLE_KEY`, `HF_TOKEN` (write-scoped), `GH_PAT` (used by the kernel to clone the repo), `FHSC_API_KEY`, `FHSC_API_SECRET` (your data-vendor credentials, required: without them the collection step fetches nothing, yet can still finish green). Market data is stored in the Hugging Face dataset `PhongHPham/vn_cross_sectional_ranking_data_storage`, not in the repo. `precompute_model.yml` replaces the `__HF_TOKEN__` and `__GH_PAT__` placeholders in `kaggle_kernel/kernel.py` with these secrets before pushing it to Kaggle; the kernel aborts with "Secrets were not injected" if a placeholder is still present. Never commit `kernel.py` with real tokens filled in. The workflow pins the Kaggle CLI (`kaggle==1.7.4.5`) and installs `six` explicitly, because newer unpinned releases failed at import on the GitHub runner.
 
-## Data note
+## Data and simulation notes
 
 Results produced before the FHSC migration used the old vnstock5 data, which was unadjusted for corporate actions (for example, one-day drops of 15-33% on stock-dividend ex-dates) and included 2016. They are not comparable with the current dataset; rerun backtests before quoting numbers.
+
+The same applies to results from the earlier simulator, which rebalanced on a fixed 21-day calendar, reused the sell-day basket for buying, tried each exit once and kept delisted positions at their last price. Backtests, tuning runs and Monte Carlo baselines from that version should be rerun.
 
 ## Research background
 
